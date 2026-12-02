@@ -229,12 +229,29 @@ jobs:
             $window = Get-Process FileUploaderWindow -ErrorAction SilentlyContinue
             if (-not $window) { throw "The launcher served, but the Pake window never started." }
             Write-Host "window OK - FileUploaderWindow running as PID $($window.Id)"
+
+            # A blank window still counts as "started" above, so keep a picture
+            # of the screen as an artifact: the only way to see what it drew.
+            Start-Sleep -Seconds 5
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $shot = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+            [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
+            $shot.Save("window-screenshot.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            Write-Host "screenshot saved ($($screen.Width)x$($screen.Height))"
           } finally {
             Stop-App
           }
 
           $size = [math]::Round(((Get-ChildItem -Recurse staging | Measure-Object Length -Sum).Sum / 1MB), 1)
           Write-Host "OK - ${size} MB in total"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: window-screenshot
+          path: window-screenshot.png
+          if-no-files-found: warn
 
       - name: Zip
         shell: pwsh
