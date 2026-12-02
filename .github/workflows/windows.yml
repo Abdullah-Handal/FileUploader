@@ -236,7 +236,8 @@ jobs:
             }
             if ($job.state -ne 'done') { throw "Uploading never finished: $($job.state) $($job.error)" }
             $back = Join-Path $env:RUNNER_TEMP "back.bin"
-            Invoke-WebRequest -UseBasicParsing $job.direct -OutFile $back
+            # As a script, not a browser: filebin shows browsers a page first.
+            Invoke-WebRequest -UseBasicParsing -UserAgent "curl/8.9" $job.direct -OutFile $back
             if ((Get-FileHash $back).Hash -ne $want) { throw "The file downloaded from $($job.direct) differs from the one uploaded." }
             Write-Host "round trip OK - $($bytes.Length) bytes via $($job.direct), link $($job.link) $($job.error)"
             $left = Get-ChildItem $env:TEMP -Directory -Filter 'fileuploader-*' -ErrorAction SilentlyContinue

@@ -218,7 +218,7 @@ Each was verified by uploading a file and downloading it again byte-for-byte.
 | 3 hours | uguu.se | 128 MB | serves the file directly |
 | 1 day | tmpfiles.org | 100 MB | opens a page with a download button |
 | 3 days | temp.sh | 4 GB | opens a page with a download button |
-| 6 days | filebin.net | 600 MB | serves the file directly |
+| 6 days | filebin.net | 600 MB | opens a page with a download button |
 
 Links can be downloaded as many times as you like while they last.
 

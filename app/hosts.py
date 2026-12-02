@@ -186,6 +186,8 @@ class Host:
 
 # Every host here was checked on 2026-12-02 by uploading a file and fetching
 # it back: uguu.se and filebin.net byte for byte, tmpfiles.org through its page.
+# filebin.net redirects scripts (curl) straight to the file, but shows a browser
+# a page first, so for the person clicking the link it is not direct.
 HOSTS = {
     "1h": Host(
         id="1h",
@@ -231,7 +233,7 @@ HOSTS = {
         # real ceiling is unpublished, raise this once a bigger one is tested.
         max_bytes=600 * MB,
         origin="filebin.net",
-        direct=True,
+        direct=False,
         send=_upload_filebin,
     ),
 }
