@@ -168,7 +168,34 @@ jobs:
             Start-Sleep -Seconds 2
           }
 
-          # 1. The server half, on its own, with no window involved.
+          # 1. The whole thing, first: it needs no upload host, so a host that is
+          # down cannot hide what the window draws. Launched with no arguments it must find the
+          # window beside it, bind the one port that window was built against,
+          # and start it. A blank window cannot be caught from here, but a
+          # window that never launches, or a launcher that fell back to the
+          # browser on a random port, both can.
+          $app = Start-Process -PassThru -FilePath $exe
+          try {
+            if (-not (Wait-ForPage 8765)) { throw "The launcher did not serve on the port the window expects (8765)." }
+            Start-Sleep -Seconds 5
+            $window = Get-Process FileUploaderWindow -ErrorAction SilentlyContinue
+            if (-not $window) { throw "The launcher served, but the Pake window never started." }
+            Write-Host "window OK - FileUploaderWindow running as PID $($window.Id)"
+
+            # A blank window still counts as "started" above, so keep a picture
+            # of the screen as an artifact: the only way to see what it drew.
+            Start-Sleep -Seconds 5
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $shot = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+            [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
+            $shot.Save("window-screenshot.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            Write-Host "screenshot saved ($($screen.Width)x$($screen.Height))"
+          } finally {
+            Stop-App
+          }
+
+          # 2. The server half, on its own, with no window involved.
           $serve = Start-Process -PassThru -FilePath $exe -ArgumentList '--serve','--port','8899'
           try {
             if (-not (Wait-ForPage 8899)) { throw "The server never served the interface." }
@@ -213,32 +240,6 @@ jobs:
             Write-Host "round trip OK - $($bytes.Length) bytes via $($job.direct), link $($job.link) $($job.error)"
             $left = Get-ChildItem $env:TEMP -Directory -Filter 'fileuploader-*' -ErrorAction SilentlyContinue
             if ($left) { throw "The temporary copy was not cleaned up: $($left.FullName)" }
-          } finally {
-            Stop-App
-          }
-
-          # 2. The whole thing. Launched with no arguments it must find the
-          # window beside it, bind the one port that window was built against,
-          # and start it. A blank window cannot be caught from here, but a
-          # window that never launches, or a launcher that fell back to the
-          # browser on a random port, both can.
-          $app = Start-Process -PassThru -FilePath $exe
-          try {
-            if (-not (Wait-ForPage 8765)) { throw "The launcher did not serve on the port the window expects (8765)." }
-            Start-Sleep -Seconds 5
-            $window = Get-Process FileUploaderWindow -ErrorAction SilentlyContinue
-            if (-not $window) { throw "The launcher served, but the Pake window never started." }
-            Write-Host "window OK - FileUploaderWindow running as PID $($window.Id)"
-
-            # A blank window still counts as "started" above, so keep a picture
-            # of the screen as an artifact: the only way to see what it drew.
-            Start-Sleep -Seconds 5
-            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-            $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $shot = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
-            [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
-            $shot.Save("window-screenshot.png", [System.Drawing.Imaging.ImageFormat]::Png)
-            Write-Host "screenshot saved ($($screen.Width)x$($screen.Height))"
           } finally {
             Stop-App
           }
