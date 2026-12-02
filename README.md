@@ -15,11 +15,13 @@ handing them a permanent copy. Pick a file, get a short link, send it. The link 
 │   ║        or drop one here          ║ │
 │   ╚══════════════════════════════════╝ │
 │   VANISHES AFTER                       │
-│   ──────●───────────────○──────        │
-│      3 hours          3 days           │
+│   ──○──────○──────○──────●──────○──    │
+│    1h     3h     1d     3d     6d      │
 │      up to 4 GB · stored on temp.sh    │
 │   CUSTOM LINK — OPTIONAL               │
 │   ulvis.net/ [ holidayphotos         ] │
+│   PASSWORD — OPTIONAL                  │
+│   [                                  ] │
 │   [           Get link              ]  │
 └────────────────────────────────────────┘
 ```
@@ -32,7 +34,7 @@ alongside it.
 | System | File | Size |
 |---|---|---|
 | Windows 10 / 11, 64-bit | [`FileUploader-windows.zip`](https://github.com/Abdullah-Handal/FileUploader/releases/latest/download/FileUploader-windows.zip) | 18 MB |
-| Linux, 64-bit | [`fileuploader`](https://github.com/Abdullah-Handal/FileUploader/releases/latest/download/fileuploader) | 48 MB |
+| Linux, 64-bit | run from source, below | — |
 
 ### Windows
 
@@ -77,13 +79,18 @@ opens in your browser instead.
 
 ### Linux
 
+No Linux binary is attached to current releases (the last one is
+[v1.1.0](https://github.com/Abdullah-Handal/FileUploader/releases/tag/v1.1.0),
+without the newer features). Run it from source instead:
+
 ```bash
-curl -L -o fileuploader https://github.com/Abdullah-Handal/FileUploader/releases/latest/download/fileuploader
-chmod +x fileuploader
-./fileuploader
+git clone https://github.com/Abdullah-Handal/FileUploader.git
+cd FileUploader
+./run.sh
 ```
 
-To add it to your applications menu:
+To build a binary of your own, see [Making the executable](#making-the-executable).
+To add that binary to your applications menu:
 
 ```bash
 curl -L -o install.sh https://github.com/Abdullah-Handal/FileUploader/raw/master/install.sh
@@ -103,7 +110,11 @@ opens in your browser instead.
 
 ## What it does
 
-- **Share a file.** Native file picker, or drop a file onto the window.
+- **Share a file, several files or a folder.** Native file picker, or drop
+  onto the window. Several files, or a folder, go up as one `.zip`.
+- **Protect it with a password.** Optional. The link then gives a zip encrypted
+  with AES-256; it opens in 7-Zip or WinRAR (the zip support built into Windows
+  cannot open it). Send the password some other way than the link.
 - **Share text.** Paste something, name it, and it becomes a `.txt` you can send.
   The text file is kept on your machine after the link expires.
 - **Choose how long it lives.** The lifetime picks the host, because that is the
@@ -111,6 +122,13 @@ opens in your browser instead.
 - **Name your own link.** Optional. Blank gives you a random one. A link is
   public: anyone who guesses the name can download the file until it expires,
   so pick something that is not easy to guess for anything private.
+- **Cancel, and survive a dropped connection.** A running upload can be
+  cancelled; a connection that drops is retried twice before giving up.
+  Closing the window does not stop an upload: it finishes and lands in Recent.
+- **QR code** of the link, for opening it on a phone. The link is also copied
+  for you the moment it is ready.
+- **Recent links** show the time each has left, and can be removed one by one
+  or all at once.
 
 ## Building it yourself
 
@@ -192,12 +210,15 @@ copy needs as much free disk space as the file itself.
 
 ## Hosts
 
-Both were verified by uploading a file and downloading it again byte-for-byte.
+Each was verified by uploading a file and downloading it again byte-for-byte.
 
 | Lifetime | Host | Max size | Link |
 |---|---|---|---|
+| 1 hour | tmpfiles.org | 100 MB | opens a page with a download button |
 | 3 hours | uguu.se | 128 MB | serves the file directly |
+| 1 day | tmpfiles.org | 100 MB | opens a page with a download button |
 | 3 days | temp.sh | 4 GB | opens a page with a download button |
+| 6 days | filebin.net | 600 MB | opens a page with a download button |
 
 Links can be downloaded as many times as you like while they last.
 

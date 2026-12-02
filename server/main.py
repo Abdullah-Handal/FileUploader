@@ -6,16 +6,20 @@ the only thing standing between the page and the upload machinery in ``app``.
 
 from __future__ import annotations
 
+import io
 import re
+import secrets
 import shutil
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+import segno
 
 from app import hosts, paths, shell, shortener, uploader
 from app.uploader import registry
@@ -44,10 +48,16 @@ async def own_page_only(request: Request, call_next):
     return await call_next(request)
 
 
+# Long enough for a passphrase, short enough that nobody pastes a file in.
+Password = Field(default="", max_length=200)
+
+
 class ShareRequest(BaseModel):
-    path: str = Field(min_length=1)
+    path: str = ""
+    paths: list[str] = []
     alias: str = ""
     lifetime: str = hosts.DEFAULT
+    password: str = Password
 
 
 class TextRequest(BaseModel):
@@ -55,6 +65,28 @@ class TextRequest(BaseModel):
     filename: str = ""
     alias: str = ""
     lifetime: str = hosts.DEFAULT
+    password: str = Password
+
+
+class StagedRequest(BaseModel):
+    batch: str
+    alias: str = ""
+    lifetime: str = hosts.DEFAULT
+    password: str = Password
+    bundle: str = ""
+
+
+class BatchRequest(BaseModel):
+    batch: str
+
+
+class ForgetRequest(BaseModel):
+    link: str
+    created: int
+
+
+class CopyRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4096)
 
 
 class AliasRequest(BaseModel):
@@ -78,6 +110,29 @@ def safe_filename(raw: str) -> str:
     return name
 
 
+def safe_relpath(raw: str) -> str:
+    """A path inside a dropped folder, each part reduced by safe_filename."""
+    parts = [safe_filename(part) for part in (raw or "").replace("\\", "/").split("/")]
+    return "/".join(part for part in parts if part)
+
+
+_BATCH = re.compile(r"^[a-f0-9]{16,32}$")
+
+
+def _batch_dir(batch: str) -> Path:
+    """The private folder a browser-mode upload stages its files in."""
+    if not _BATCH.match(batch or ""):
+        raise HTTPException(400, "Bad batch id.")
+    return Path(tempfile.gettempdir()) / f"fileuploader-{batch}"
+
+
+def _bundle_name(raw: str) -> str:
+    name = safe_filename(raw)
+    if not name:
+        return ""
+    return name if name.lower().endswith(".zip") else name + ".zip"
+
+
 def _check(alias: str, lifetime: str) -> None:
     if lifetime not in hosts.HOSTS:
         raise HTTPException(400, f"Lifetime must be one of {', '.join(hosts.ORDER)}.")
@@ -90,8 +145,19 @@ def _check(alias: str, lifetime: str) -> None:
 async def share(request: ShareRequest) -> dict:
     """Share a file already on this machine, by path, without copying it."""
     _check(request.alias, request.lifetime)
+    items = request.paths or ([request.path] if request.path else [])
+    if not items:
+        raise HTTPException(400, "Pick a file first.")
+    # One folder shared on its own is named after the folder.
+    one_folder = len(items) == 1 and Path(items[0]).is_dir()
     try:
-        registry.start(request.path, request.alias.strip(), request.lifetime)
+        registry.start(
+            items,
+            request.alias.strip(),
+            request.lifetime,
+            password=request.password,
+            bundle=_bundle_name(Path(items[0]).name) if one_folder else "",
+        )
     except hosts.UploadError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"ok": True}
@@ -120,7 +186,7 @@ async def share_text(request: TextRequest) -> dict:
     destination.write_text(request.text, encoding="utf-8")
 
     try:
-        registry.start(destination, request.alias.strip(), request.lifetime)
+        registry.start(destination, request.alias.strip(), request.lifetime, password=request.password)
     except hosts.UploadError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"ok": True, "saved_to": str(destination)}
@@ -128,7 +194,7 @@ async def share_text(request: TextRequest) -> dict:
 
 @app.post("/api/share-upload")
 async def share_upload(
-    request: Request, name: str = "", alias: str = "", lifetime: str = hosts.DEFAULT
+    request: Request, name: str = "", alias: str = "", lifetime: str = hosts.DEFAULT, password: str = ""
 ) -> dict:
     """Share a file sent through the page, as the raw request body.
 
@@ -142,6 +208,8 @@ async def share_upload(
     the copy.
     """
     _check(alias, lifetime)
+    if len(password) > 200:
+        raise HTTPException(400, "That password is too long.")
     if registry.busy():
         raise HTTPException(409, "An upload is already running.")
 
@@ -163,12 +231,121 @@ async def share_upload(
                 if written > host.max_bytes:
                     raise too_big
                 out.write(chunk)
-        registry.start(destination, alias.strip(), lifetime, cleanup=True)
+        registry.start(destination, alias.strip(), lifetime, cleanup=temp_dir, password=password)
     except BaseException as exc:  # includes the sender going away mid-file
         shutil.rmtree(temp_dir, ignore_errors=True)
         if isinstance(exc, hosts.UploadError):
             raise HTTPException(400, str(exc)) from exc
         raise
+    return {"ok": True}
+
+
+@app.post("/api/stage")
+async def stage(request: Request, batch: str, path: str, lifetime: str = hosts.DEFAULT) -> dict:
+    """Receive one file of a several-file or folder share, as the raw body.
+
+    The page sends each file here, then calls /api/share-staged to pack and
+    share them all. Kept to the chosen lifetime's limit in total.
+    """
+    _check("", lifetime)
+    if registry.busy():
+        raise HTTPException(409, "An upload is already running.")
+    folder = _batch_dir(batch)
+    relative = safe_relpath(path)
+    if not relative:
+        raise HTTPException(400, "Bad file name.")
+    limit = hosts.HOSTS[lifetime].max_bytes
+    folder.mkdir(exist_ok=True)
+    already = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+
+    destination = folder / relative
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        written = 0
+        with destination.open("wb") as out:
+            async for chunk in request.stream():
+                written += len(chunk)
+                if already + written > limit:
+                    raise HTTPException(413, f"Together these files are more than {hosts.HOSTS[lifetime].max_label}.")
+                out.write(chunk)
+    except BaseException:  # includes the sender going away mid-file
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return {"ok": True}
+
+
+@app.post("/api/share-staged")
+async def share_staged(request: StagedRequest) -> dict:
+    """Pack and share every file staged under one batch."""
+    _check(request.alias, request.lifetime)
+    folder = _batch_dir(request.batch)
+    files = sorted(f for f in folder.rglob("*") if f.is_file()) if folder.is_dir() else []
+    if not files:
+        raise HTTPException(400, "No files arrived.")
+    items = [(f, f.relative_to(folder).as_posix()) for f in files]
+    try:
+        registry.start(
+            items,
+            request.alias.strip(),
+            request.lifetime,
+            cleanup=folder,
+            password=request.password,
+            bundle=_bundle_name(request.bundle),
+        )
+    except hosts.UploadError as exc:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True}
+
+
+@app.post("/api/unstage")
+async def unstage(request: BatchRequest) -> dict:
+    """Drop the files of a several-file share the page gave up on."""
+    shutil.rmtree(_batch_dir(request.batch), ignore_errors=True)
+    return {"ok": True}
+
+
+@app.post("/api/new-batch")
+async def new_batch() -> dict:
+    return {"batch": secrets.token_hex(12)}
+
+
+@app.post("/api/cancel")
+async def cancel() -> dict:
+    """Stop the running share; it ends in the "cancelled" state."""
+    if not registry.cancel():
+        raise HTTPException(409, "Nothing is uploading.")
+    return {"ok": True}
+
+
+@app.post("/api/use-direct")
+async def use_direct() -> dict:
+    """Skip the short link and keep the host's own link."""
+    try:
+        registry.keep_direct()
+    except hosts.UploadError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True}
+
+
+@app.get("/api/qr")
+async def qr(url: str) -> Response:
+    """The link as a QR code, for opening it on a phone."""
+    if not url.startswith(("https://", "http://")) or len(url) > 2048:
+        raise HTTPException(400, "Not a link.")
+    # A standalone SVG: the inline flavour has no xmlns, and <img> then shows nothing.
+    out = io.BytesIO()
+    segno.make(url, error="m").save(out, kind="svg", scale=6, border=2, dark="#000", light="#fff")
+    return Response(out.getvalue(), media_type="image/svg+xml")
+
+
+@app.post("/api/copy")
+async def copy(request: CopyRequest) -> dict:
+    """Put text on the clipboard, for windows where the page cannot."""
+    try:
+        shell.copy_text(request.text)
+    except OSError as exc:
+        raise HTTPException(500, str(exc)) from exc
     return {"ok": True}
 
 
@@ -199,6 +376,19 @@ async def reset() -> dict:
 @app.get("/api/history")
 async def get_history() -> dict:
     return {"entries": uploader.history()}
+
+
+@app.post("/api/history/forget")
+async def forget(request: ForgetRequest) -> dict:
+    if not uploader.forget(request.link, request.created):
+        raise HTTPException(404, "That link is not in the history.")
+    return {"ok": True}
+
+
+@app.post("/api/history/clear")
+async def clear_history() -> dict:
+    uploader.clear_history()
+    return {"ok": True}
 
 
 @app.post("/api/open")
