@@ -212,7 +212,8 @@ jobs:
             Write-Host "port OK - a second copy was refused"
 
             # Upload a file the way the window does, then download it again.
-            # This goes to the real 3-hour host, so it proves the bundled TLS
+            # This goes to the real 6-day host (filebin, a direct link; uguu.se does
+            # not resolve from the runners), so it proves the bundled TLS
             # certificates and the whole share path, not just that it starts.
             $sample = Join-Path $env:RUNNER_TEMP "sample.bin"
             $bytes = New-Object byte[] (1MB)
@@ -222,7 +223,7 @@ jobs:
             $base = "http://127.0.0.1:8899"
             $job = $null
             foreach ($attempt in 1..3) {
-              Invoke-RestMethod -Method Post -InFile $sample -ContentType application/octet-stream "$base/api/share-upload?name=ci-sample.bin&lifetime=3h" | Out-Null
+              Invoke-RestMethod -Method Post -InFile $sample -ContentType application/octet-stream "$base/api/share-upload?name=ci-sample.bin&lifetime=6d" | Out-Null
               foreach ($i in 1..90) {
                 $job = Invoke-RestMethod "$base/api/status"
                 if ($job.state -in 'done', 'error') { break }
