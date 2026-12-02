@@ -257,6 +257,16 @@
   .entry .who { flex: 1; font-size: 12px; color: var(--faint); text-align: right; word-break: break-all; }
   .entry.gone code { color: var(--faint); text-decoration-line: line-through; cursor: default; }
   .empty { font-size: 12.5px; color: var(--faint); }
+  .linkish { background: none; border: 0; padding: 0; color: var(--muted); font: inherit;
+             font-size: 12px; text-decoration: underline; cursor: pointer; }
+  .linkish:hover { color: var(--ember); }
+  .well-extra { text-align: center; margin-top: 8px; }
+  .entry .left-time { font-family: var(--mono); font-size: 11px; color: var(--faint); white-space: nowrap; }
+  .entry .drop { background: none; border: 0; color: var(--faint); cursor: pointer; font-size: 14px; padding: 0 2px; }
+  .entry .drop:hover { color: var(--alarm); }
+  .history-head { display: flex; justify-content: space-between; align-items: baseline; }
+  .qr { display: flex; justify-content: center; margin-top: 14px; }
+  .qr img { width: 180px; height: 180px; background: #fff; padding: 6px; border-radius: 6px; }
 
   .hide { display: none !important; }
 
@@ -285,7 +295,9 @@
         <strong id="wellTitle">Choose a file</strong>
         <em id="wellHint">or drop one here</em>
       </div>
-      <input type="file" id="fileInput" class="hide">
+      <input type="file" id="fileInput" class="hide" multiple>
+      <input type="file" id="folderInput" class="hide" webkitdirectory>
+      <div class="well-extra"><button type="button" class="linkish" id="folderBtn">or share a whole folder</button></div>
     </div>
 
     <div class="stack hide" id="paneText">
@@ -313,6 +325,16 @@
       <div class="note bad hide" id="aliasNote"></div>
     </div>
 
+    <div class="stack">
+      <div class="label">Password — optional</div>
+      <input class="field" id="password" type="password" placeholder="leave blank for none"
+             autocomplete="new-password" spellcheck="false">
+      <div class="note hide" id="passwordNote" style="text-align:left">
+        The link gives a zip that asks for this password. Send the password separately.
+        It opens with 7-Zip or WinRAR; the zip support built into Windows cannot open it.
+      </div>
+    </div>
+
     <button class="go" id="go" disabled>Get link</button>
     <div class="note hide bad" id="formError"></div>
   </section>
@@ -322,6 +344,8 @@
     <div class="name" id="workName"></div>
     <div class="meter" id="meter"><i id="meterBar"></i></div>
     <div class="counts" id="workCounts"></div>
+    <div class="row" style="justify-content:center"><button id="cancelBtn">Cancel</button></div>
+    <div class="note">You can close the window: the upload carries on, and the link lands in Recent.</div>
   </section>
 
   <!-- result ----------------------------------------------------------- -->
@@ -333,8 +357,10 @@
       <div class="row">
         <button id="copyBtn">Copy</button>
         <button id="openBtn">Open</button>
+        <button id="qrBtn">QR code</button>
         <button id="againBtn">Share another</button>
       </div>
+      <div class="qr hide" id="qrBox"><img id="qrImg" alt="QR code of the link"></div>
       <div class="meta" id="resultMeta"></div>
     </div>
   </section>
@@ -350,13 +376,18 @@
       <div class="row">
         <button id="retryBtn">Use this link</button>
         <button id="randomBtn">Give me a random one</button>
+        <button id="directBtn">Keep the long link</button>
       </div>
+      <div class="meta" id="retryDirect"></div>
     </div>
   </section>
 
   <!-- history ---------------------------------------------------------- -->
   <div class="history">
-    <div class="label">Recent</div>
+    <div class="history-head">
+      <div class="label">Recent</div>
+      <button type="button" class="linkish hide" id="clearBtn">Clear all</button>
+    </div>
     <div id="historyList"><div class="empty">Links you make will be listed here.</div></div>
   </div>
 </main>
@@ -369,8 +400,13 @@ const native = () => typeof window.pywebview !== "undefined" && window.pywebview
 
 let CONFIG = { lifetimes: [], default: "3d" };
 let mode = "file";
-let picked = null;          // {path, name, size} from the native picker
-let pickedBlob = null;      // File object, when the file was dropped
+let picked = null;          // {paths, name, size, folder} from the native picker
+let pickedBlobs = [];       // File objects, when picked or dropped through the page
+let pickedName = "";        // what the well shows for pickedBlobs
+let pickedFolder = false;   // pickedBlobs came from a folder
+let staging = null;         // AbortController while files are handed to the app
+let stagingBatch = null;    // the batch those files are being staged under
+let justSent = false;       // this window started the share now being watched
 let lifetime = "3d";
 let poller = null;
 let ticker = null;
@@ -391,8 +427,19 @@ function show(section) {
   }
 }
 
-async function api(path, body, raw) {
-  const options = { method: body === undefined ? "GET" : "POST" };
+function pickedBytes() {
+  if (picked) return picked.size;
+  return pickedBlobs.reduce((sum, file) => sum + file.size, 0);
+}
+
+function leftText(ms) {
+  if (ms <= 0) return "expired";
+  const d = Math.floor(ms / 86400000), h = Math.floor(ms / 3600000) % 24, m = Math.floor(ms / 60000) % 60;
+  return d ? d + "d " + h + "h left" : h ? h + "h " + m + "m left" : Math.max(m, 1) + "m left";
+}
+
+async function api(path, body, raw, signal) {
+  const options = { method: body === undefined ? "GET" : "POST", signal: signal };
   if (body !== undefined) {
     if (raw) { options.body = body; }
     else { options.headers = { "Content-Type": "application/json" }; options.body = JSON.stringify(body); }
@@ -443,7 +490,7 @@ function setLifetime(value) {
 
 function warnIfTooBig() {
   const entry = current();
-  const bytes = picked ? picked.size : (pickedBlob ? pickedBlob.size : 0);
+  const bytes = pickedBytes();
   if (!entry || !bytes) { $("formError").classList.add("hide"); return; }
   if (bytes > entry.max_bytes) {
     const roomier = CONFIG.lifetimes.find((e) => e.max_bytes >= bytes);
@@ -468,10 +515,10 @@ function setMode(next) {
 
 function refreshGo() {
   const entry = current();
-  const bytes = picked ? picked.size : (pickedBlob ? pickedBlob.size : 0);
+  const bytes = pickedBytes();
   const fits = !entry || !bytes || bytes <= entry.max_bytes;
   const ready = mode === "file"
-    ? Boolean(picked || pickedBlob) && fits
+    ? Boolean(picked || pickedBlobs.length) && fits
     : $("textBody").value.trim().length > 0;
   $("go").disabled = !ready;
 }
@@ -486,31 +533,36 @@ function showPicked(name, bytes) {
 
 // ------------------------------------------------------------------ picking
 
-async function pick() {
+async function pick(folder) {
   if (native()) {
-    const result = await window.pywebview.api.pick_file();
+    const result = await (folder ? window.pywebview.api.pick_folder() : window.pywebview.api.pick_file());
     if (!result.ok) {
       if (!result.cancelled) fail(result.error || "Could not open the file picker.");
       return;
     }
-    picked = result; pickedBlob = null;
-    showPicked(result.name, result.size);
+    picked = result; pickedBlobs = [];
+    showPicked(result.name + (result.folder ? " (folder)" : ""), result.size);
   } else {
-    $("fileInput").click();
+    $(folder ? "folderInput" : "fileInput").click();
   }
 }
 
-$("fileInput").onchange = (event) => {
-  const file = event.target.files[0];
-  if (!file) return;
-  pickedBlob = file; picked = null;
-  showPicked(file.name, file.size);
-};
-
-function acceptDrop(file) {
-  pickedBlob = file; picked = null;
+function takeBlobs(files, folder) {
+  if (!files.length) return;
+  pickedBlobs = files; picked = null; pickedFolder = folder;
+  pickedName = folder
+    ? (files[0].webkitRelativePath || files[0].name).split("/")[0]
+    : files.length === 1 ? files[0].name : files.length + " files";
   setMode("file");
-  showPicked(file.name, file.size);
+  showPicked(pickedName + (folder ? " (folder)" : ""), pickedBytes());
+}
+
+$("fileInput").onchange = (event) => { takeBlobs([...event.target.files], false); event.target.value = ""; };
+$("folderInput").onchange = (event) => { takeBlobs([...event.target.files], true); event.target.value = ""; };
+$("folderBtn").onclick = () => pick(true);
+
+function acceptDrop(files) {
+  takeBlobs(files, false);
 }
 
 // ------------------------------------------------------------------ sending
@@ -524,6 +576,7 @@ function fail(message) {
 async function send() {
   $("formError").classList.add("hide");
   const alias = $("alias").value.trim();
+  const password = $("password").value;
   $("go").disabled = true;
 
   try {
@@ -533,28 +586,48 @@ async function send() {
         filename: $("textName").value,
         alias: alias,
         lifetime: lifetime,
+        password: password,
       });
     } else if (picked) {
-      await api("/api/share", { path: picked.path, alias: alias, lifetime: lifetime });
-    } else if (pickedBlob) {
-      // The file itself is the body, so the server can write it straight to disk.
+      await api("/api/share", { paths: picked.paths, alias: alias, lifetime: lifetime, password: password });
+    } else if (pickedBlobs.length) {
+      // Each file itself is a body, so the server can write it straight to disk.
       // Handing over a few GB takes a while, and fetch reports no progress.
       show("working");
-      $("workName").textContent = pickedBlob.name;
+      $("workName").textContent = pickedName;
       $("meter").classList.add("idle");
-      $("workCounts").textContent = "Handing the file to the app…";
-      const query = new URLSearchParams({ name: pickedBlob.name, alias: alias, lifetime: lifetime });
-      await api("/api/share-upload?" + query, pickedBlob, true);
+      staging = new AbortController();
+      if (pickedBlobs.length === 1 && !pickedFolder) {
+        $("workCounts").textContent = "Handing the file to the app…";
+        const query = new URLSearchParams({ name: pickedBlobs[0].name, alias: alias, lifetime: lifetime, password: password });
+        await api("/api/share-upload?" + query, pickedBlobs[0], true, staging.signal);
+      } else {
+        stagingBatch = (await api("/api/new-batch", {})).batch;
+        for (const [i, file] of pickedBlobs.entries()) {
+          $("workCounts").textContent = "Handing file " + (i + 1) + " of " + pickedBlobs.length + " to the app…";
+          const query = new URLSearchParams({ batch: stagingBatch, path: file.webkitRelativePath || file.name, lifetime: lifetime });
+          await api("/api/stage?" + query, file, true, staging.signal);
+        }
+        await api("/api/share-staged", {
+          batch: stagingBatch, alias: alias, lifetime: lifetime, password: password,
+          bundle: pickedFolder ? pickedName : "",
+        });
+        stagingBatch = null;
+      }
+      staging = null;
     } else {
       throw new Error("Pick a file first.");
     }
   } catch (error) {
+    if (stagingBatch) api("/api/unstage", { batch: stagingBatch }).catch(() => {});
+    staging = null; stagingBatch = null;
     show("form");
-    fail(error.message);
+    fail(error.name === "AbortError" ? "Cancelled. Nothing was shared." : error.message);
     $("go").disabled = false;
     return;
   }
 
+  justSent = true;
   show("working");
   startPolling();
 }
@@ -572,9 +645,10 @@ async function tick() {
   let job;
   try { job = await api("/api/status"); } catch { return; }
 
-  if (job.state === "uploading" || job.state === "shortening") {
+  if (job.state === "packing" || job.state === "uploading" || job.state === "shortening") {
     show("working");
-    $("workName").textContent = job.name;
+    $("workName").textContent = job.name + (job.protected ? " · password" : "");
+    $("cancelBtn").disabled = job.state === "shortening";
     const bar = $("meter");
     if (job.state === "shortening") {
       $("meterBar").style.width = "100%";
@@ -583,15 +657,26 @@ async function tick() {
     } else {
       bar.classList.toggle("idle", job.total === 0);
       $("meterBar").style.width = job.percent + "%";
-      $("workCounts").textContent = job.sent_text + " of " + job.total_text + " · " + job.percent + "%";
+      const doing = job.state === "packing" ? "Packing · " : job.attempt > 1
+        ? "Connection dropped, sending again (" + job.attempt + " of " + job.attempts + ") · " : "";
+      $("workCounts").textContent = doing + job.sent_text + " of " + job.total_text + " · " + job.percent + "%";
     }
     return;
   }
 
   stopPolling();
 
+  if (job.state === "cancelled") {
+    justSent = false;
+    await api("/api/reset", {}).catch(() => {});
+    show("form");
+    fail("Cancelled. Nothing was shared.");
+    $("go").disabled = false;
+    return;
+  }
   if (job.state === "error" && job.alias_rejected) {
     $("retryWhy").textContent = job.error;
+    $("retryDirect").textContent = "Your file is already up: " + job.direct;
     $("retryAlias").value = "";
     show("retry");
     $("retryAlias").focus();
@@ -606,6 +691,8 @@ async function tick() {
   if (job.state === "done") {
     showResult(job);
     loadHistory();
+    // Copied for you, but only for a share this window just made.
+    if (justSent) { justSent = false; copy(job.link, $("copyBtn")); }
   }
 }
 
@@ -618,8 +705,11 @@ function showResult(job) {
   $("resultMeta").textContent = job.name + " · " + job.total_text + " · on " + job.origin
     + (job.error ? " · " + job.error : "");
 
+  $("qrBox").classList.add("hide");
   const hours = job.hours || 72;
-  const deadline = Date.now() + hours * 3600 * 1000;
+  // From when the link went live, not from now: a reopened window must not
+  // show a nearly dead link with its whole life ahead of it.
+  const deadline = (job.finished_at ? job.finished_at * 1000 : Date.now()) + hours * 3600 * 1000;
   clearInterval(ticker);
   const burn = () => {
     const remaining = deadline - Date.now();
@@ -649,6 +739,9 @@ async function copy(text, button) {
     if (native()) {
       const result = await window.pywebview.api.copy(text);
       done = result.ok;
+    } else {
+      // The Pake window has no clipboard API and no bridge; the app can copy.
+      done = await api("/api/copy", { text: text }).then(() => true, () => false);
     }
   }
   if (button) {
@@ -672,6 +765,7 @@ async function loadHistory() {
   try { entries = (await api("/api/history")).entries; } catch { return; }
 
   const list = $("historyList");
+  $("clearBtn").classList.toggle("hide", !entries.length);
   if (!entries.length) {
     list.innerHTML = '<div class="empty">Links you make will be listed here.</div>';
     return;
@@ -689,7 +783,18 @@ async function loadHistory() {
     const who = document.createElement("div");
     who.className = "who";
     who.textContent = entry.name;
-    row.append(code, who);
+    const left = document.createElement("span");
+    left.className = "left-time";
+    left.textContent = entry.expired ? "expired" : leftText(entry.expires * 1000 - Date.now());
+    const drop = document.createElement("button");
+    drop.className = "drop";
+    drop.type = "button";
+    drop.title = "Remove from this list";
+    drop.setAttribute("aria-label", "Remove " + entry.name + " from this list");
+    drop.textContent = "×";
+    drop.onclick = () => api("/api/history/forget", { link: entry.link, created: entry.created })
+      .then(loadHistory, loadHistory);
+    row.append(code, who, left, drop);
     list.appendChild(row);
   }
 }
@@ -698,9 +803,9 @@ async function loadHistory() {
 
 $("tabFile").onclick = () => setMode("file");
 $("tabText").onclick = () => setMode("text");
-$("well").onclick = pick;
+$("well").onclick = () => pick(false);
 $("well").onkeydown = (event) => {
-  if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(); }
+  if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(false); }
 };
 $("textBody").oninput = refreshGo;
 $("go").onclick = send;
@@ -715,11 +820,41 @@ $("alias").oninput = () => {
 };
 
 $("copyBtn").onclick = (event) => copy($("resultLink").textContent, event.target);
+$("qrBtn").onclick = () => {
+  const box = $("qrBox");
+  if (box.classList.contains("hide")) $("qrImg").src = "/api/qr?url=" + encodeURIComponent($("resultLink").href);
+  box.classList.toggle("hide");
+};
+$("cancelBtn").onclick = () => {
+  if (staging) { staging.abort(); return; }
+  api("/api/cancel", {}).catch(() => {});
+};
+$("directBtn").onclick = async () => {
+  try { await api("/api/use-direct", {}); } catch (error) { $("retryWhy").textContent = error.message; return; }
+  show("working");
+  startPolling();
+};
+// Two clicks, because a webview window may not show a confirm() box.
+$("clearBtn").onclick = async () => {
+  const button = $("clearBtn");
+  if (button.dataset.armed !== "1") {
+    button.dataset.armed = "1";
+    button.textContent = "Click again to clear";
+    setTimeout(() => { button.dataset.armed = ""; button.textContent = "Clear all"; }, 3000);
+    return;
+  }
+  button.dataset.armed = "";
+  button.textContent = "Clear all";
+  await api("/api/history/clear", {}).catch(() => {});
+  loadHistory();
+};
+$("password").oninput = () => $("passwordNote").classList.toggle("hide", !$("password").value);
 $("openBtn").onclick = () => openOut($("resultLink").href);
 $("resultLink").onclick = (event) => { event.preventDefault(); openOut($("resultLink").href); };
 $("againBtn").onclick = async () => {
   await api("/api/reset", {});
-  picked = null; pickedBlob = null;
+  picked = null; pickedBlobs = []; pickedFolder = false;
+  $("password").value = ""; $("passwordNote").classList.add("hide");
   $("well").classList.remove("loaded");
   $("wellTitle").textContent = "Choose a file";
   $("wellHint").textContent = "or drop one here";
@@ -755,8 +890,8 @@ document.addEventListener("dragleave", () => $("well").classList.remove("hot"));
 document.addEventListener("drop", (e) => {
   e.preventDefault();
   $("well").classList.remove("hot");
-  const file = e.dataTransfer && e.dataTransfer.files[0];
-  if (file) acceptDrop(file);
+  const files = e.dataTransfer ? [...e.dataTransfer.files] : [];
+  if (files.length) acceptDrop(files);
 });
 
 // -------------------------------------------------------------------- start

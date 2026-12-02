@@ -17,7 +17,7 @@ def offline(monkeypatch):
 
     sent = []
 
-    def fake_send(path, host_id, on_progress=None):
+    def fake_send(path, host_id, on_progress=None, on_retry=None):
         sent.append((path.name, path.read_bytes(), host_id))
         return "https://host.example/" + path.name
 

@@ -29,7 +29,7 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w")  # noqa: SIM115
 
-from app import paths, shell  # noqa: E402
+from app import paths, shell, uploader  # noqa: E402
 from server.main import app as fastapi_app  # noqa: E402
 
 log = logging.getLogger("fileuploader")
@@ -126,6 +126,25 @@ class _Server:
         self._thread.join(timeout=10)
 
 
+def _describe(picked) -> dict:
+    """What the page needs to know about the files or folder just picked."""
+    if not picked:
+        return {"ok": False, "cancelled": True}
+    targets = [str(p) for p in (picked if isinstance(picked, (list, tuple)) else [picked])]
+    try:
+        size = sum(
+            sum(f.stat().st_size for f in Path(t).rglob("*") if f.is_file()) if os.path.isdir(t)
+            else os.path.getsize(t)
+            for t in targets
+        )
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+    name = os.path.basename(targets[0].rstrip("/\\")) if len(targets) == 1 else f"{len(targets)} files"
+    folder = len(targets) == 1 and os.path.isdir(targets[0])
+    # "path" stays for one plain file, the shape older pages expect.
+    return {"ok": True, "paths": targets, "path": targets[0], "name": name, "size": size, "folder": folder}
+
+
 class Api:
     """Methods the page can call as ``window.pywebview.api.*``."""
 
@@ -144,43 +163,25 @@ class Api:
         if self.window is None:
             return {"ok": False, "error": "No window."}
 
-        picked = self.window.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=False)
-        if not picked:
-            return {"ok": False, "cancelled": True}
+        picked = self.window.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=True)
+        return _describe(picked)
 
-        target = picked[0] if isinstance(picked, (list, tuple)) else picked
-        try:
-            size = os.path.getsize(target)
-        except OSError as exc:
-            return {"ok": False, "error": str(exc)}
-        return {"ok": True, "path": str(target), "name": os.path.basename(target), "size": size}
+    def pick_folder(self) -> dict:
+        """Open the OS folder picker; the folder is shared as one zip."""
+        import webview
+
+        if self.window is None:
+            return {"ok": False, "error": "No window."}
+        picked = self.window.create_file_dialog(webview.FOLDER_DIALOG)
+        return _describe(picked)
 
     def copy(self, text: str) -> dict:
-        """Put text on the clipboard.
-
-        The page tries navigator.clipboard first; this is the fallback for
-        webview backends where that is unavailable.
-        """
-        if IS_WINDOWS:
-            commands = [["clip"]]
-            missing = "clip.exe is missing from PATH."
-        else:
-            commands = [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-ib"]]
-            missing = "No clipboard tool found (install wl-clipboard or xclip)."
-
-        # UTF-8 rather than the console codepage: what gets copied is a short
-        # ASCII link, for which the two are identical, and guessing the codepage
-        # wrongly would corrupt the one thing this method exists to hand over.
-        payload = text.encode("utf-8", "replace")
-        for command in commands:
-            try:
-                subprocess.run(
-                    command, input=payload, check=True, timeout=5, creationflags=_NO_WINDOW
-                )
-                return {"ok": True}
-            except (OSError, subprocess.SubprocessError):
-                continue
-        return {"ok": False, "error": missing}
+        """Put text on the clipboard, for webviews without navigator.clipboard."""
+        try:
+            shell.copy_text(text)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True}
 
     def reveal_texts(self) -> dict:
         """Open the saved-text folder in the system file manager."""
@@ -346,6 +347,7 @@ def main(argv=None) -> int:
         return 1
 
     paths.data_dir().mkdir(parents=True, exist_ok=True)
+    uploader.sweep_temp()
 
     headless = args.serve or args.browser
     shell = None if headless else _find_shell()
@@ -412,8 +414,20 @@ def main(argv=None) -> int:
             except KeyboardInterrupt:
                 pass
     finally:
+        _finish_running_share()
         server.stop()
     return 0
+
+
+def _finish_running_share() -> None:
+    """Closing the window must not cut an upload off half way.
+
+    The share carries on with no window; its link lands in the history, and
+    starting the app again shows it (on Windows, the new window joins this
+    copy while it is still running).
+    """
+    while uploader.registry.busy():
+        time.sleep(1)
 
 
 if __name__ == "__main__":
